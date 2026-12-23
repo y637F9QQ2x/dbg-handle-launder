@@ -1,26 +1,27 @@
 # dbg-handle-launder
 
-Debug object handle laundering BOF for remote code execution. Exploits the Windows kernel debug subsystem to escalate a minimal-privilege process handle into PROCESS_ALL_ACCESS and THREAD_ALL_ACCESS handles that are invisible to EDR handle-stripping callbacks, then uses the escalated handles to map and execute a shellcode payload in the target process.
+Debug object handle laundering BOF. Uses the Windows kernel debug subsystem to turn a minimal-privilege process handle (`PROCESS_SUSPEND_RESUME`, 0x0800) into a process handle with access mask `0x12367b` and a thread handle with access mask `0x121c7b`. These masks are subsets of `PROCESS_ALL_ACCESS` and `THREAD_ALL_ACCESS`, not the full masks; the process mask includes `PROCESS_VM_READ`, `PROCESS_VM_WRITE`, `PROCESS_VM_OPERATION`, `PROCESS_CREATE_THREAD` and `PROCESS_DUP_HANDLE`. The escalated handles are created in the caller's own handle table, so a driver's `ObRegisterCallbacks` handle callback still receives them and can remove rights; the conversion does not hide them from such a callback. The BOF then attempts to deliver a shellcode payload into the target through a shared section. It does not start the mapped code.
 
 ## How It Works
 
-dbg-handle-launder chains three under-documented behaviors in the kernel debug subsystem to produce escalated process and thread handles that never pass through ObRegisterCallbacks:
+dbg-handle-launder chains three behaviors in the kernel debug subsystem to produce escalated process and thread handles. These handles still pass through `ObRegisterCallbacks` handle callbacks, because they are created in the caller's own handle table:
 
 1. **NtDebugActiveProcess requires only PROCESS_SUSPEND_RESUME (0x0800).**
    The initial NtOpenProcess call requests only this minimal access mask. EDR kernel callbacks registered via ObRegisterCallbacks see only 0x0800 at handle creation time, well below any threshold that would trigger handle stripping or alerting.
 
-2. **DbgkpOpenHandles creates kernel-mode handles that skip ObRegisterCallbacks.**
-   When NtWaitForDebugEvent dequeues the CREATE_PROCESS debug event, the kernel internally calls DbgkpOpenHandles. This function calls ObOpenObjectByPointer with AccessMode set to KernelMode and requests PROCESS_ALL_ACCESS for the process handle and THREAD_ALL_ACCESS for the initial thread handle. Because the access mode is KernelMode, the ObpCreateHandle path skips ObRegisterCallbacks post-create notifications entirely. The escalated handles are delivered to user mode in the DBGUI_WAIT_STATE_CHANGE structure without any EDR callback ever observing their creation.
+2. **DbgkpOpenHandles creates the escalated handles with KernelMode access mode.**
+   When NtWaitForDebugEvent dequeues the CREATE_PROCESS debug event, the kernel internally calls DbgkpOpenHandles. This function calls ObOpenObjectByPointer with AccessMode set to KernelMode and requests 0x12067b for the process handle and 0x12007b for the initial thread handle. KernelMode skips the access check against the target's security descriptor, so the requested rights are granted without that check. The process and thread open routines then add the limited-information rights, so the delivered handles have 0x12367b and 0x121c7b. The handles are delivered to user mode in the DBGUI_WAIT_STATE_CHANGE structure. Because they go into the caller's own handle table (not the kernel handle table), ObpCreateHandle still invokes the pre-operation ObRegisterCallbacks callbacks for them, and a callback can remove rights.
 
-3. **The debug subsystem is not instrumented by ETW-TI.**
-   NtCreateDebugObject, NtDebugActiveProcess, NtWaitForDebugEvent, NtDebugContinue, NtSetInformationDebugObject, and NtRemoveProcessDebug do not appear in the ETW-TI instrumented syscall table. The kernel debug subsystem does not call EtwTiLogReadWriteVm or any other TI logging function. The entire attach-escalate-detach sequence produces zero ETW-TI events.
+3. **The debug syscalls have no ETW-TI event of their own.**
+   NtCreateDebugObject, NtDebugActiveProcess, NtWaitForDebugEvent, NtDebugContinue, NtSetInformationDebugObject, and NtRemoveProcessDebug have no ETW-TI event of their own, and the debug path does not call EtwTiLogReadWriteVm. The debug path does reach the suspend and resume code, which writes FREEZE_PROCESS, THAW_PROCESS and RESUME_THREAD events when the target has process or thread suspend and resume logging turned on. On a target without that logging, the attach-escalate-detach sequence produces no ETW-TI event; the section delivery step produces MAPVIEW_REMOTE.
 
-After obtaining the escalated PROCESS_ALL_ACCESS handle, the BOF:
+After obtaining the escalated process handle (mask 0x12367b), the BOF:
 
-- Creates a shared section with MaximumProtection set to PAGE_EXECUTE_READ (strict W^X).
-- Maps an RW view locally, writes the shellcode payload, then unmaps the local view.
-- Maps an RX view into the target process using the escalated handle.
-- Cleans up debug state: sets KillOnExit to FALSE via NtSetInformationDebugObject, detaches via NtRemoveProcessDebug, and closes the debug object. After cleanup, NtQueryInformationProcess(ProcessDebugPort) on the target returns NULL. No debug state remains.
+- Cleans up debug state first: sets KillOnExit to FALSE via NtSetInformationDebugObject, detaches via NtRemoveProcessDebug, and closes the debug object. After cleanup, NtQueryInformationProcess(ProcessDebugPort) on the target returns NULL. No debug state remains.
+- Creates a shared section with MaximumProtection set to PAGE_EXECUTE_READ.
+- Attempts to map an RW view locally to write the shellcode payload. A writable view is not compatible with a PAGE_EXECUTE_READ section, so as published this local map is refused and the delivery does not complete; for both views to map, the section's maximum protection has to be PAGE_EXECUTE_READWRITE.
+- Maps an RX view into the target process using the escalated handle. No single view is ever both writable and executable (W^X).
+- Does not start the mapped code.
 
 ## Usage
 
@@ -77,13 +78,13 @@ Running with no arguments on either loader exits cleanly with exit code 0 and pr
 | Event | Triggering operation | Notes |
 |-------|---------------------|-------|
 | None from `ALLOCVM_REMOTE` | N/A | No remote memory allocation. The shared section is mapped, not allocated. |
-| None from `WRITEVM_REMOTE` | N/A | Shellcode is written to the **local** RW mapping. No NtWriteVirtualMemory on the remote process for the payload. |
+| None from `WRITEVM_REMOTE` | N/A | The payload is not written to the remote process with NtWriteVirtualMemory. The code issues one NtWriteVirtualMemory call on the escalated handle with a length of zero (a handle probe). |
 | None from `PROTECTEXECVM` | N/A | No NtProtectVirtualMemory call. The remote mapping is created as RX from the start via section MaximumProtection. |
 | None from `SetContextThread` | N/A | No thread context manipulation. |
 | None from `QueueApcThread` | N/A | No APC queuing. |
-| `MapViewRemote` | NtMapViewOfSection into target process | **This is the only ETW-TI event generated.** The remote RX section mapping fires MapViewRemote. This event has lower monitoring priority than the five events above. |
+| `MapViewRemote` | NtMapViewOfSection into target process | On a target without suspend and resume logging, **this is the only ETW-TI event generated.** The remote RX section mapping fires MapViewRemote. This event has lower monitoring priority than the five events above. |
 
-The debug subsystem APIs (NtCreateDebugObject, NtDebugActiveProcess, NtWaitForDebugEvent, NtDebugContinue, NtSetInformationDebugObject, NtRemoveProcessDebug) are **not instrumented by ETW-TI** and produce zero TI events.
+The six debug subsystem APIs (NtCreateDebugObject, NtDebugActiveProcess, NtWaitForDebugEvent, NtDebugContinue, NtSetInformationDebugObject, NtRemoveProcessDebug) have **no ETW-TI event of their own**. The debug path's only ETW-TI events are the FREEZE_PROCESS, THAW_PROCESS and RESUME_THREAD events written by the suspend and resume code it calls, and only when the target has suspend and resume logging turned on.
 
 ### Minifilter IRPs generated
 
@@ -95,7 +96,7 @@ The debug subsystem APIs (NtCreateDebugObject, NtDebugActiveProcess, NtWaitForDe
 
 | Callback | Triggered | Notes |
 |----------|-----------|-------|
-| `ObRegisterCallbacks` (process) | Yes | At the initial NtOpenProcess call. Access mask: `PROCESS_SUSPEND_RESUME` (0x0800) only. The escalated PROCESS_ALL_ACCESS handle created by DbgkpOpenHandles does **not** trigger ObRegisterCallbacks because it is opened with KernelMode access mode. |
+| `ObRegisterCallbacks` (process) | Yes | Two process-handle creates for the target. The initial NtOpenProcess shows `PROCESS_SUSPEND_RESUME` (0x0800). The escalated handle created by DbgkpOpenHandles (mask `0x12367b`) **also** reaches the handle callbacks, because it goes into the caller's own handle table; KernelMode skips the access check, not the callback. |
 | `ObRegisterCallbacks` (section) | Yes | At NtMapViewOfSection for the remote mapping. Standard section-mapping callback. |
 | `PsSetCreateProcessNotifyRoutine` | No | No process creation. |
 | `PsSetCreateThreadNotifyRoutine` | No | No thread creation. |
@@ -108,11 +109,11 @@ The debug subsystem APIs (NtCreateDebugObject, NtDebugActiveProcess, NtWaitForDe
 |--------|-------------|---------------|
 | Target process (initial) | `PROCESS_SUSPEND_RESUME` (0x0800) | Opened at the start, closed after debug detach. |
 | Debug object | `DEBUG_ALL_ACCESS` (0x001F) | Created for attach, closed after detach. |
-| Target process (escalated) | `PROCESS_ALL_ACCESS` (0x001FFFFF) | Returned by DbgkpOpenHandles. Never seen by ObRegisterCallbacks. Used for remote section mapping, closed after operation. |
-| Target thread (escalated) | `THREAD_ALL_ACCESS` (0x001FFFFF) | Returned by DbgkpOpenHandles. Available for callback triggering. Closed after operation. |
+| Target process (escalated) | `0x12367b` (subset of PROCESS_ALL_ACCESS) | Returned by DbgkpOpenHandles. Reaches the handle callbacks like any user-table handle. Used for remote section mapping, closed after operation. |
+| Target thread (escalated) | `0x121c7b` (subset of THREAD_ALL_ACCESS) | Returned by DbgkpOpenHandles. Stored and closed after operation; the section mapping uses only the process handle. |
 | Section object | `SECTION_ALL_ACCESS` (0x000F001F) | Created for W^X mapping, closed after both views are established. |
 
-The critical detail: the escalated PROCESS_ALL_ACCESS and THREAD_ALL_ACCESS handles are created inside the kernel by DbgkpOpenHandles with KernelMode access mode. ObRegisterCallbacks post-create notifications are skipped for KernelMode callers, so EDR handle-stripping callbacks never observe these handles.
+The detail that matters: the escalated handles (process mask `0x12367b`, thread mask `0x121c7b`) are created inside the kernel by DbgkpOpenHandles with KernelMode access mode. KernelMode skips the access check against the target's security descriptor, not the handle callbacks. Because the handles go into the caller's own handle table and not the kernel handle table, ObpCreateHandle still invokes the pre-operation ObRegisterCallbacks callbacks for them, and a callback can remove rights. The kernel ignores rights removed by a callback only for a kernel handle (OBJ_KERNEL_HANDLE), which these are not.
 
 ### Hook evasion status
 
@@ -120,9 +121,9 @@ The critical detail: the escalated PROCESS_ALL_ACCESS and THREAD_ALL_ACCESS hand
 |-------|--------|
 | User-mode ntdll hooks | **Evaded** via indirect syscalls (Hell's Hall + gadget within ntdll). |
 | Return address validation | **Spoofed** via `spoof.h` trampoline. Return address on the stack points within ntdll. |
-| Kernel ETW-TI | **Mostly avoided by design.** Only MapViewRemote fires. The debug subsystem APIs are not TI-instrumented. |
+| Kernel ETW-TI | **Mostly avoided by design.** On a target without suspend and resume logging only MapViewRemote fires; with that logging on, freeze, thaw and resume events also fire. The debug syscalls have no TI event of their own. |
 | Kernel ETW call stack collection | **Not evaded.** Kernel-side stack capture (Elastic Security Labs) sees the true caller. User-mode spoofing does not affect this. |
-| ObRegisterCallbacks handle stripping | **Avoided for the escalated handles.** The initial handle shows only PROCESS_SUSPEND_RESUME. The escalated handles are created with KernelMode access mode and never pass through the callback. |
+| ObRegisterCallbacks handle stripping | **Not avoided.** The initial handle shows only PROCESS_SUSPEND_RESUME, but the escalated handle (mask 0x12367b) still reaches the handle callbacks, which can remove rights from it. KernelMode skips only the access check, not the callback. |
 | Kernel anti-debug checks | **Clean.** Debug state is fully removed before the payload is mapped. ProcessDebugPort returns NULL after detach. |
 
 ### Sigma rule mappings
@@ -136,7 +137,7 @@ The critical detail: the escalated PROCESS_ALL_ACCESS and THREAD_ALL_ACCESS hand
 | Shared section with EXECUTE protection | **Applicable** | SEC_COMMIT sections with PAGE_EXECUTE_READ MaximumProtection are uncommon in normal application behavior. |
 | Remote NtMapViewOfSection | **Applicable** | MapViewRemote ETW-TI fires and is monitored by most EDR products. However, it carries lower priority than ALLOCVM_REMOTE or WRITEVM_REMOTE. |
 | Unbacked executable memory | **Not applicable to payload** | The remote mapping is MEM_MAPPED (section-backed), not MEM_PRIVATE. The BOF code itself runs on the beacon's heap (MEM_PRIVATE + PAGE_EXECUTE_READ), which is a structural property of all BOFs. |
-| Handle access mask escalation pattern | **No known rule** | No public Sigma rule correlates a low-mask NtOpenProcess followed by an escalated handle from the debug subsystem. The escalated handle is not visible to user-mode telemetry. |
+| Handle access mask escalation pattern | **No known rule** | I know of no public Sigma rule that correlates a low-mask NtOpenProcess with a later escalated handle from the debug subsystem. The escalated handle (mask 0x12367b), held in the same handle table as a 0x0800 open to the same target, is a forensic indicator, and a kernel handle callback observes its creation. |
 
 ### Memory residue
 
