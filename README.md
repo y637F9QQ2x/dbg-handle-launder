@@ -1,18 +1,18 @@
 # dbg-handle-launder
 
-Debug object handle laundering BOF. Uses the Windows kernel debug subsystem to turn a minimal-privilege process handle (`PROCESS_SUSPEND_RESUME`, 0x0800) into a process handle with access mask `0x12367b` and a thread handle with access mask `0x121c7b`. These masks are subsets of `PROCESS_ALL_ACCESS` and `THREAD_ALL_ACCESS`, not the full masks; the process mask includes `PROCESS_VM_READ`, `PROCESS_VM_WRITE`, `PROCESS_VM_OPERATION`, `PROCESS_CREATE_THREAD` and `PROCESS_DUP_HANDLE`. The escalated handles are created in the caller's own handle table, so a driver's `ObRegisterCallbacks` handle callback still receives them and can remove rights; the conversion does not hide them from such a callback. The BOF then attempts to deliver a shellcode payload into the target through a shared section. It does not start the mapped code.
+Debug object handle laundering BOF. Uses the Windows kernel debug subsystem to turn a minimal-privilege process handle (`PROCESS_SUSPEND_RESUME`, 0x0800) into a process handle with access mask `0x12367b` and a thread handle with access mask `0x121c7b`. These masks are subsets of `PROCESS_ALL_ACCESS` and `THREAD_ALL_ACCESS`, not the full masks; the process mask includes `PROCESS_VM_READ`, `PROCESS_VM_WRITE`, `PROCESS_VM_OPERATION`, `PROCESS_CREATE_THREAD` and `PROCESS_DUP_HANDLE`. The escalated handles are created in the caller's own handle table, so a driver's `ObRegisterCallbacks` handle callback still receives them and can remove rights. The BOF then attempts to deliver a shellcode payload into the target through a shared section. It does not start the mapped code.
 
 ## How It Works
 
-dbg-handle-launder chains three behaviors in the kernel debug subsystem to produce escalated process and thread handles. These handles still pass through `ObRegisterCallbacks` handle callbacks, because they are created in the caller's own handle table:
+dbg-handle-launder chains three behaviors in the kernel debug subsystem to produce escalated process and thread handles:
 
-1. **NtDebugActiveProcess requires only PROCESS_SUSPEND_RESUME (0x0800).**
-   The initial NtOpenProcess call requests only this minimal access mask. EDR kernel callbacks registered via ObRegisterCallbacks see only 0x0800 at handle creation time, well below any threshold that would trigger handle stripping or alerting.
+1. NtDebugActiveProcess requires only PROCESS_SUSPEND_RESUME (0x0800).
+   The initial NtOpenProcess call requests only this minimal access mask. EDR kernel callbacks registered via ObRegisterCallbacks see only 0x0800 at handle creation time.
 
-2. **DbgkpOpenHandles creates the escalated handles with KernelMode access mode.**
+2. DbgkpOpenHandles creates the escalated handles with KernelMode access mode.
    When NtWaitForDebugEvent dequeues the CREATE_PROCESS debug event, the kernel internally calls DbgkpOpenHandles. This function calls ObOpenObjectByPointer with AccessMode set to KernelMode and requests 0x12067b for the process handle and 0x12007b for the initial thread handle. KernelMode skips the access check against the target's security descriptor, so the requested rights are granted without that check. The process and thread open routines then add the limited-information rights, so the delivered handles have 0x12367b and 0x121c7b. The handles are delivered to user mode in the DBGUI_WAIT_STATE_CHANGE structure. Because they go into the caller's own handle table (not the kernel handle table), ObpCreateHandle still invokes the pre-operation ObRegisterCallbacks callbacks for them, and a callback can remove rights.
 
-3. **The debug syscalls have no ETW-TI event of their own.**
+3. The debug syscalls have no ETW-TI event of their own.
    NtCreateDebugObject, NtDebugActiveProcess, NtWaitForDebugEvent, NtDebugContinue, NtSetInformationDebugObject, and NtRemoveProcessDebug have no ETW-TI event of their own, and the debug path does not call EtwTiLogReadWriteVm. The debug path does reach the suspend and resume code, which writes FREEZE_PROCESS, THAW_PROCESS and RESUME_THREAD events when the target has process or thread suspend and resume logging turned on. On a target without that logging, the attach-escalate-detach sequence produces no ETW-TI event; the section delivery step produces MAPVIEW_REMOTE.
 
 After obtaining the escalated process handle (mask 0x12367b), the BOF:
@@ -96,7 +96,7 @@ The six debug subsystem APIs (NtCreateDebugObject, NtDebugActiveProcess, NtWaitF
 
 | Callback | Triggered | Notes |
 |----------|-----------|-------|
-| `ObRegisterCallbacks` (process) | Yes | Two process-handle creates for the target. The initial NtOpenProcess shows `PROCESS_SUSPEND_RESUME` (0x0800). The escalated handle created by DbgkpOpenHandles (mask `0x12367b`) **also** reaches the handle callbacks, because it goes into the caller's own handle table; KernelMode skips the access check, not the callback. |
+| `ObRegisterCallbacks` (process) | Yes | Two process-handle creates for the target. The initial NtOpenProcess shows `PROCESS_SUSPEND_RESUME` (0x0800). The escalated handle (mask `0x12367b`) also reaches the callbacks (see step 2 under How It Works). |
 | `ObRegisterCallbacks` (section) | Yes | At NtMapViewOfSection for the remote mapping. Standard section-mapping callback. |
 | `PsSetCreateProcessNotifyRoutine` | No | No process creation. |
 | `PsSetCreateThreadNotifyRoutine` | No | No thread creation. |
@@ -109,11 +109,11 @@ The six debug subsystem APIs (NtCreateDebugObject, NtDebugActiveProcess, NtWaitF
 |--------|-------------|---------------|
 | Target process (initial) | `PROCESS_SUSPEND_RESUME` (0x0800) | Opened at the start, closed after debug detach. |
 | Debug object | `DEBUG_ALL_ACCESS` (0x001F) | Created for attach, closed after detach. |
-| Target process (escalated) | `0x12367b` (subset of PROCESS_ALL_ACCESS) | Returned by DbgkpOpenHandles. Reaches the handle callbacks like any user-table handle. Used for remote section mapping, closed after operation. |
+| Target process (escalated) | `0x12367b` (subset of PROCESS_ALL_ACCESS) | Returned by DbgkpOpenHandles. Used for remote section mapping, closed after operation. |
 | Target thread (escalated) | `0x121c7b` (subset of THREAD_ALL_ACCESS) | Returned by DbgkpOpenHandles. Stored and closed after operation; the section mapping uses only the process handle. |
 | Section object | `SECTION_ALL_ACCESS` (0x000F001F) | Created for W^X mapping, closed after both views are established. |
 
-The detail that matters: the escalated handles (process mask `0x12367b`, thread mask `0x121c7b`) are created inside the kernel by DbgkpOpenHandles with KernelMode access mode. KernelMode skips the access check against the target's security descriptor, not the handle callbacks. Because the handles go into the caller's own handle table and not the kernel handle table, ObpCreateHandle still invokes the pre-operation ObRegisterCallbacks callbacks for them, and a callback can remove rights. The kernel ignores rights removed by a callback only for a kernel handle (OBJ_KERNEL_HANDLE), which these are not.
+The escalated handles are not kernel handles (OBJ_KERNEL_HANDLE), so the kernel does not ignore rights that a callback removes from them.
 
 ### Hook evasion status
 
@@ -123,7 +123,7 @@ The detail that matters: the escalated handles (process mask `0x12367b`, thread 
 | Return address validation | **Spoofed** via `spoof.h` trampoline. Return address on the stack points within ntdll. |
 | Kernel ETW-TI | **Mostly avoided by design.** On a target without suspend and resume logging only MapViewRemote fires; with that logging on, freeze, thaw and resume events also fire. The debug syscalls have no TI event of their own. |
 | Kernel ETW call stack collection | **Not evaded.** Kernel-side stack capture (Elastic Security Labs) sees the true caller. User-mode spoofing does not affect this. |
-| ObRegisterCallbacks handle stripping | **Not avoided.** The initial handle shows only PROCESS_SUSPEND_RESUME, but the escalated handle (mask 0x12367b) still reaches the handle callbacks, which can remove rights from it. KernelMode skips only the access check, not the callback. |
+| ObRegisterCallbacks handle stripping | **Not avoided.** The initial handle shows only PROCESS_SUSPEND_RESUME, but the escalated handle (mask 0x12367b) still reaches the callbacks. |
 | Kernel anti-debug checks | **Clean.** Debug state is fully removed before the payload is mapped. ProcessDebugPort returns NULL after detach. |
 
 ### Sigma rule mappings
